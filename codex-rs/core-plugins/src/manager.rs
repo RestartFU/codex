@@ -720,6 +720,7 @@ pub struct PluginsManager {
     loaded_plugins_load_semaphore: Semaphore,
     skill_root_loader: Arc<dyn SkillRootLoader<PluginSkillRoot>>,
     tool_suggest_metadata_cache: ToolSuggestMetadataCache,
+    global_discovery_cache: crate::remote::GlobalDiscoveryCache,
     remote_installed_plugins_cache: RwLock<RemoteInstalledPluginsCache>,
     remote_installed_plugin_bundle_sync_gate: Arc<RemoteCacheGate>,
     remote_installed_plugins_cache_refresh_state: RwLock<RemoteInstalledPluginsCacheRefreshState>,
@@ -999,6 +1000,7 @@ impl PluginsManager {
             loaded_plugins_load_semaphore: Semaphore::new(/*permits*/ 1),
             skill_root_loader,
             tool_suggest_metadata_cache,
+            global_discovery_cache: crate::remote::GlobalDiscoveryCache::default(),
             remote_installed_plugins_cache: RwLock::new(RemoteInstalledPluginsCache::default()),
             remote_installed_plugin_bundle_sync_gate,
             remote_installed_plugins_cache_refresh_state: RwLock::new(
@@ -1241,6 +1243,7 @@ impl PluginsManager {
     }
 
     pub fn clear_cache(&self) {
+        self.global_discovery_cache.clear();
         self.clear_loaded_plugins_cache();
         let mut featured_plugin_ids_cache = match self.featured_plugin_ids_cache.write() {
             Ok(cache) => cache,
@@ -1605,20 +1608,29 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
     ) -> Vec<crate::remote::RemoteDiscoverablePlugin> {
+        self.shared_global_discoverable_plugins(config, auth)
+            .to_vec()
+    }
+
+    pub(crate) fn shared_global_discoverable_plugins(
+        &self,
+        config: &PluginsConfigInput,
+        auth: Option<&CodexAuth>,
+    ) -> Arc<[crate::remote::RemoteDiscoverablePlugin]> {
         if !config.plugins_enabled || !config.remote_plugin_enabled {
-            return Vec::new();
+            return Arc::default();
         }
         let Some(auth) = auth.filter(|auth| auth.uses_codex_backend()) else {
-            return Vec::new();
+            return Arc::default();
         };
         let Some(account_id) = auth.get_account_id() else {
-            return Vec::new();
+            return Arc::default();
         };
         if account_id.is_empty() {
-            return Vec::new();
+            return Arc::default();
         }
 
-        crate::remote::cached_global_remote_discoverable_plugins(
+        self.global_discovery_cache.load(
             self.codex_home.as_path(),
             &self.remote_plugin_service_config(config),
             auth,

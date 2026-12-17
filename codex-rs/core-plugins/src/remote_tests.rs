@@ -493,6 +493,93 @@ async fn remote_catalog_cache_modes_control_refresh_and_persist_fetched_results(
 }
 
 #[test]
+fn global_discovery_reuses_one_snapshot_until_the_catalog_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let config = RemotePluginServiceConfig::new(
+        "https://chatgpt.com/backend-api".to_string(),
+        crate::test_support::test_http_client_factory(),
+        /*product_sku*/ None,
+    );
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+    let cache = GlobalDiscoveryCache::default();
+    let scope = RemotePluginScope::Global;
+    let write = |name| {
+        catalog_cache::write_cached_directory_plugins(
+            home.path(),
+            &config,
+            &auth,
+            scope,
+            /*collection*/ None,
+            &[directory_plugin("plugin-test", name)],
+        );
+    };
+    let load = || cache.load(home.path(), &config, &auth);
+
+    write("alpha");
+    let barrier = std::sync::Barrier::new(2);
+    let first = std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            load()
+        });
+        barrier.wait();
+        let first = load();
+        assert!(Arc::ptr_eq(&first, &other.join().unwrap()));
+        first
+    });
+    assert_eq!(first[0].name, "alpha");
+    assert!(Arc::ptr_eq(&first, &load()));
+
+    write("bravo");
+    let replaced = load();
+    assert_eq!(replaced[0].name, "bravo");
+    assert!(Arc::ptr_eq(&replaced, &load()));
+    cache.clear();
+    assert!(!Arc::ptr_eq(&replaced, &load()));
+
+    catalog_cache::remove_cached_directory_plugins(
+        home.path(),
+        &config,
+        &auth,
+        scope,
+        /*collection*/ None,
+    );
+    assert!(load().is_empty());
+}
+
+#[test]
+fn global_discovery_does_not_reuse_another_accounts_catalog() {
+    let home = tempfile::tempdir().unwrap();
+    let config = RemotePluginServiceConfig::new(
+        "https://chatgpt.com/backend-api".to_string(),
+        crate::test_support::test_http_client_factory(),
+        /*product_sku*/ None,
+    );
+    let cache = GlobalDiscoveryCache::default();
+    let auth = |id| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("chatgpt-account-id", http::HeaderValue::from_static(id));
+        CodexAuth::Headers(codex_login::AuthHeaders::new(headers))
+    };
+    let first = auth("first");
+    let second = auth("second");
+    for (actor, name) in [(&first, "alpha"), (&second, "bravo")] {
+        catalog_cache::write_cached_directory_plugins(
+            home.path(),
+            &config,
+            actor,
+            RemotePluginScope::Global,
+            /*collection*/ None,
+            &[directory_plugin("plugin-test", name)],
+        );
+    }
+
+    for (actor, name) in [(&first, "alpha"), (&second, "bravo"), (&first, "alpha")] {
+        assert_eq!(cache.load(home.path(), &config, actor)[0].name, name);
+    }
+}
+
+#[test]
 fn catalog_cache_invalidation_clears_global_collections_and_preserves_other_scopes() {
     let codex_home = tempfile::tempdir().expect("create codex home");
     let config = RemotePluginServiceConfig::new(
