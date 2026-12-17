@@ -95,6 +95,7 @@ pub(crate) fn new_with_runtime_auth(
 
 mod account_skills;
 mod catalog_cache;
+pub(crate) use catalog_cache::GlobalDiscoveryCache;
 mod plugin_capabilities;
 mod remote_installed_plugin_sync;
 mod search;

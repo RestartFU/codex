@@ -1,3 +1,4 @@
+use super::RemoteDiscoverablePlugin;
 use super::RemotePluginCatalogCacheMode;
 use super::RemotePluginDirectoryItem;
 use super::RemotePluginScope;
@@ -20,7 +21,10 @@ use std::io;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::SystemTime;
 use tracing::warn;
 
 // `plugin/list` and other callers that assume all plugins are available locally will be
@@ -67,6 +71,103 @@ impl RemotePluginCatalogCacheKey {
         }
 
         Some(cache_key)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CatalogRevision {
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: SystemTime,
+}
+
+impl CatalogRevision {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(not(unix))]
+            created: metadata.created().ok()?,
+        })
+    }
+}
+
+struct DiscoverySnapshot {
+    revision: CatalogRevision,
+    plugins: Arc<[RemoteDiscoverablePlugin]>,
+}
+
+/// Keep one account's discovery fields per manager, without retaining the full directory or JSON.
+#[derive(Default)]
+pub(crate) struct GlobalDiscoveryCache {
+    snapshot: Mutex<Option<DiscoverySnapshot>>,
+}
+
+impl GlobalDiscoveryCache {
+    pub(crate) fn load(
+        &self,
+        codex_home: &Path,
+        config: &RemotePluginServiceConfig,
+        auth: &CodexAuth,
+    ) -> Arc<[RemoteDiscoverablePlugin]> {
+        let Some(key) = RemotePluginCatalogCacheKey::new(
+            config,
+            auth,
+            RemotePluginScope::Global,
+            /*collection*/ None,
+        ) else {
+            return Arc::default();
+        };
+        let path = cache_path(codex_home, &key);
+        // Serialize cold loads so simultaneous turns don't each parse the same large catalog.
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let revision = CatalogRevision::read(&path);
+        if let Some(cached) = snapshot.as_ref()
+            && Some(&cached.revision) == revision.as_ref()
+        {
+            return Arc::clone(&cached.plugins);
+        }
+
+        *snapshot = None;
+        let plugins: Arc<[_]> =
+            super::cached_global_remote_discoverable_plugins(codex_home, config, auth).into();
+        // Do not remember read failures or race a concurrent atomic catalog replacement.
+        if !plugins.is_empty()
+            && let Some(revision) = revision
+            && CatalogRevision::read(&path).as_ref() == Some(&revision)
+        {
+            *snapshot = Some(DiscoverySnapshot {
+                revision,
+                plugins: Arc::clone(&plugins),
+            });
+        }
+        plugins
+    }
+
+    pub(crate) fn clear(&self) {
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
